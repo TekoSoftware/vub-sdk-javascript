@@ -61,6 +61,7 @@ const errorOf = (e) => {
     reserve: x.reserve ?? null,
     lifted_by_top_up: x.liftedByTopUp ?? null,
     request_id: x.requestId ?? null,
+    items_done: x.items?.length ?? 0,
   };
 };
 

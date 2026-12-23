@@ -5,7 +5,7 @@
 // Сроки (`timeout`, `pollInterval`, `retryDelay`) - в секундах.
 
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, rename, stat } from 'node:fs/promises';
+import { mkdir, open, rename, stat } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { dirname } from 'node:path';
@@ -27,14 +27,130 @@ export * from './errors.js';
 const DEFAULT_URL = 'https://cloud.videouniquebooster.com';
 // Сервер отвечает на опрос одного задания не чаще раза в 2 секунды: пауза между запросами хода не меньше.
 const MIN_POLL_SECONDS = 2;
-const API = '/api/v1/video';
+const API = '/api/v1';
 const RECONNECTING = 'Переподключаюсь';
 const BATCH = 100;
 const CONFIRM_REPEATS = 60;
 const MAX_SERVER_PAUSE = 60;
+// Пауза после отказа по пределу, если сервер не назвал срок.
+const LIMIT_PAUSE = 60;
 
 /** @param {number} seconds */
 const sleep = (seconds) => new Promise((done) => setTimeout(done, Math.max(seconds, 0) * 1000));
+
+/**
+ * Берёт новые файлы череды, пока есть место и нет паузы предела.
+ * @param {Iterator<string | [string, Record<string, string>]> | AsyncIterator<string | [string, Record<string, string>]>} source
+ * @param {() => boolean} room
+ * @param {(item: string | [string, Record<string, string>]) => void} start
+ * @returns {Promise<boolean>} череда файлов кончилась
+ */
+async function takeFiles(source, room, start) {
+  while (room()) {
+    const next = await source.next();
+    if (next.done) return true;
+    start(next.value);
+  }
+  return false;
+}
+
+/**
+ * Отказ сервера по ответу: с телом - вид по коду сервера, без тела - по коду HTTP.
+ * @param {{ status: number, pause: number | null, data: Json | null }} answer
+ */
+function refusalOf({ status, pause, data }) {
+  if (data) return fromResponse(status, data.error ?? {}, pause);
+  return new VubError(`HTTP ${status}`, { code: `http_${status}`, status });
+}
+
+/**
+ * Ошибка чтения своего файла - не обрыв связи: повтор её не исправит.
+ * @param {string} path
+ * @param {unknown} cause
+ * @param {string} [field]
+ */
+function unreadable(path, cause, field) {
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  return new FileRejectedError(`the file cannot be read: ${path}: ${reason}`, { code: 'file_unreadable', field });
+}
+
+/**
+ * Файл есть и читается.
+ * @param {string} name
+ * @param {string} path
+ */
+async function checkSource(name, path) {
+  const missing = () => new FileRejectedError(`file not found: ${path}`, { code: 'file_missing', field: name });
+  let handle;
+  try {
+    if (!(await stat(path)).isFile()) throw missing();
+    handle = await open(path);
+    await handle.read(new Uint8Array(1), 0, 1, null);
+  } catch (error) {
+    if (error instanceof FileRejectedError) throw error;
+    const { code } = /** @type {{ code?: string }} */ (error);
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw missing();
+    throw unreadable(path, error, name);
+  } finally {
+    await handle?.close();
+  }
+}
+
+/**
+ * Любая ошибка после выдачи номера задания несёт этот номер.
+ * @template T
+ * @param {string} task
+ * @param {() => Promise<T>} step
+ * @returns {Promise<T>}
+ */
+async function ofTask(task, step) {
+  try {
+    return await step();
+  } catch (error) {
+    if (error instanceof VubError) error.task ??= task;
+    throw error;
+  }
+}
+
+/** Общая пауза череды после отказа по пределу: пока срок сервера не вышел, новые файлы не берутся и шаги ждут. */
+class Gate {
+  until = 0;
+  stopped = false;
+  /** @type {Set<() => void>} */
+  wakers = new Set();
+
+  /** Сколько секунд паузы осталось; 0 - паузы нет. */
+  left() {
+    return Math.max(this.until - Date.now(), 0) / 1000;
+  }
+
+  /** @param {number} seconds */
+  hold(seconds) {
+    this.until = Math.max(this.until, Date.now() + seconds * 1000);
+  }
+
+  /** Ждёт конца паузы. `false` - ожидание прервано остановкой череды. */
+  async wait() {
+    while (this.left() > 0) {
+      if (this.stopped) return false;
+      await new Promise((done) => {
+        const wake = () => {
+          clearTimeout(timer);
+          this.wakers.delete(wake);
+          done(undefined);
+        };
+        const timer = setTimeout(wake, this.left() * 1000);
+        this.wakers.add(wake);
+      });
+    }
+    return true;
+  }
+
+  stop() {
+    this.stopped = true;
+    for (const wake of [...this.wakers]) wake();
+  }
+}
 
 /**
  * @typedef {{ percent: number, state: string, text: string | null, queuePosition: number | null, task: string }} Progress
@@ -46,7 +162,7 @@ export class VubClient {
   /**
    * @param {{ key?: string, project: number, baseUrl?: string, pollInterval?: number, minPollInterval?: number,
    *   retryDelay?: number, maxAttempts?: number, busyAttempts?: number, waitCreditTimeout?: boolean }} options
-   *   `key` - ключ `vub_...`; не указан - переменная окружения `VUB_KEY`. `project` - номер проекта.
+   *   `key` - API-ключ `vub_...`; не указан - переменная окружения `VUB_KEY`. `project` - номер проекта.
    *   `pollInterval` - пауза между запросами хода (по умолчанию срок сервера); не короче 2 секунд: сервер отвечает
    *   `rate_limited` на опрос одного задания чаще. `minPollInterval` - нижняя граница паузы (2 секунды; меньшее
    *   значение нужно только проверкам самой библиотеки). `waitCreditTimeout: true` - после
@@ -54,7 +170,7 @@ export class VubClient {
    */
   constructor(options) {
     const key = options.key || process.env.VUB_KEY || '';
-    if (!key) throw new InvalidKeyError('no key: pass key or set VUB_KEY', { code: 'no_key' });
+    if (!key) throw new InvalidKeyError('no API key: pass key or set VUB_KEY', { code: 'no_key' });
     this.project = options.project;
     this.pollInterval = options.pollInterval ?? null;
     this.minPollInterval = options.minPollInterval ?? MIN_POLL_SECONDS;
@@ -116,6 +232,7 @@ export class VubClient {
    */
   async call(method, path, body, attempts = this.maxAttempts) {
     let lost = 0;
+    let broken = 0;
     let waited = 0;
     for (;;) {
       const answer = await this.attempt(method, path, body);
@@ -126,9 +243,13 @@ export class VubClient {
         continue;
       }
       if (answer.status < 400) return { status: answer.status, data: answer.data ?? {} };
-      const error = answer.data
-        ? fromResponse(answer.status, answer.data.error ?? {}, answer.pause)
-        : new VubError(`HTTP ${answer.status}`, { code: `http_${answer.status}`, status: answer.status });
+      if (answer.status === 500 && method === 'GET' && broken + 1 < attempts) {
+        broken += 1;
+        // Пауза с двух `retryDelay`: задание сервер отвечает не чаще раза в 2 секунды.
+        await sleep(this.backoff(broken + 1));
+        continue;
+      }
+      const error = refusalOf(answer);
       const pause = this.serverPause(error, waited);
       if (pause === null) throw error;
       waited += 1;
@@ -173,7 +294,7 @@ export class VubClient {
 
   // --- шаги -----------------------------------------------------------------------------------------------------
 
-  /** Свободные кредиты и остаток суточного предела ключа (`remaining`; `null` - предела нет). */
+  /** Свободные кредиты и остаток суточного предела API-ключа (`remaining`; `null` - предела нет). */
   async balance() {
     const { data } = await this.call('GET', '/balance');
     return { balance: data.balance, remaining: data.remaining ?? null };
@@ -190,16 +311,16 @@ export class VubClient {
     const names = Object.keys(extra).sort();
     /** @type {[string, string][]} */
     const sources = [['video', file], ...names.map((name) => /** @type {[string, string]} */ ([name, extra[name]]))];
-    for (const [name, path] of sources) {
-      const found = await stat(path).then((info) => info.size >= 0, () => false);
-      if (!found) throw new FileRejectedError(`file not found: ${path}`, { code: 'file_missing', field: name });
-    }
+    // До первого запроса: нечитаемый файл не заводит задание и не выдаётся за обрыв связи.
+    for (const [name, path] of sources) await checkSource(name, path);
     /** @type {Json} */
     const body = { project: options.project ?? this.project };
     if (names.length) body.files = names;
     const data = await this.issue(body, options.onProgress);
     const slots = { video: data.upload.video, ...data.upload.files };
-    for (const [name, path] of sources) await this.put(slots[name], path);
+    await ofTask(String(data.task), async () => {
+      for (const [name, path] of sources) await this.put(slots[name], path);
+    });
     return { task: String(data.task), state: String(data.state), expiresAt: data.expires_at ?? null };
   }
 
@@ -242,7 +363,11 @@ export class VubClient {
    * @returns {Promise<Error | null>} причина обрыва (повторить) или `null`; окончательный отказ - ошибкой
    */
   async putOnce(slot, path) {
-    const { size } = await stat(path);
+    const { size } = await stat(path).catch((error) => {
+      throw unreadable(path, error);
+    });
+    /** @type {Error | null} */
+    let disk = null;
     const client = slot.url.startsWith('https:') ? https : http;
     /** @type {Error | null} */
     let failure = null;
@@ -262,11 +387,20 @@ export class VubClient {
         if (!status) failure ??= new Error('connection closed');
         resolve(undefined);
       });
-      pipeline(createReadStream(path), request).catch((error) => {
+      const source = createReadStream(path);
+      // Первый обработчик: ошибка чтения своего файла запоминается раньше, чем она оборвёт запрос.
+      const watched = /** @type {{ once(event: 'error', listener: (error: Error) => void): void }} */ (
+        /** @type {unknown} */ (source)
+      );
+      watched.once('error', (error) => {
+        disk = error;
+      });
+      pipeline(source, request).catch((error) => {
         failure ??= error;
         resolve(undefined);
       });
     });
+    if (disk) throw unreadable(path, disk);
     if (failure) return failure;
     if (status < 300) return null;
     if (status < 500 && status !== 408 && status !== 429) {
@@ -280,7 +414,7 @@ export class VubClient {
    * @param {string} task
    */
   async quote(task) {
-    const { data } = await this.call('POST', '/quote', { task });
+    const { data } = await ofTask(task, () => this.call('POST', '/quote', { task }));
     return {
       price: data.price,
       reserve: data.reserve,
@@ -297,7 +431,7 @@ export class VubClient {
    * @param {string} task
    */
   async confirm(task) {
-    const { data } = await this.call('POST', `/tasks/${task}/confirm`);
+    const { data } = await ofTask(task, () => this.call('POST', `/tasks/${task}/confirm`));
     return {
       task: String(data.task),
       state: String(data.state),
@@ -339,12 +473,13 @@ export class VubClient {
 
   /** @param {string} task */
   async status(task) {
-    return VubClient.task((await this.call('GET', `/tasks/${task}`)).data);
+    return VubClient.task((await ofTask(task, () => this.call('GET', `/tasks/${task}`))).data);
   }
 
   /**
    * Ждёт готовности. По умолчанию без предела по времени, в том числе в очереди (`waiting`); `timeout` - свой срок
-   * в секундах (`WaitTimeoutError`, задание продолжается). Обрыв связи не ошибка: запросы хода повторяются.
+   * в секундах (`WaitTimeoutError`, задание продолжается). Обрыв связи и ответы 500-504 не ошибка: запросы хода
+   * повторяются.
    * @param {string} task
    * @param {{ onProgress?: OnProgress, timeout?: number }} [options]
    */
@@ -358,15 +493,10 @@ export class VubClient {
       try {
         data = (await this.call('GET', `/tasks/${task}`, undefined, 1)).data;
       } catch (failure) {
-        if (failure instanceof RateLimitedError) {
-          // Опрос чаще раза в 2 секунды: выполнить пожелание сервера (`retryAfter`), а не падать.
-          await this.pause(Math.max(failure.retryAfter ?? 0, this.minPollInterval), deadline, task);
-          continue;
-        }
-        if (!(failure instanceof ConnectionLostError)) throw failure;
-        lost += 1;
-        watch.emit(watch.percent, 'reconnecting', RECONNECTING, null);
-        await this.pause(this.backoff(Math.min(lost, 6)), deadline, task);
+        const again = this.retryPoll(failure, task, lost);
+        if (again.lost > lost) watch.emit(watch.percent, 'reconnecting', RECONNECTING, null);
+        lost = again.lost;
+        await this.pause(again.seconds, deadline, task);
         continue;
       }
       lost = 0;
@@ -376,6 +506,29 @@ export class VubClient {
       if (['failed', 'cancelled', 'expired'].includes(current.state)) throw failed(current, task);
       await this.pause(Math.max(this.pollInterval ?? current.retryAfter ?? 15, this.minPollInterval), deadline, task);
     }
+  }
+
+  /**
+   * Отказ опроса: через сколько секунд повторить и сколько сбоев подряд. Сбой связи и сервера не теряет оплаченное
+   * задание; остальные отказы - ошибкой с номером задания.
+   * @param {unknown} failure
+   * @param {string} task
+   * @param {number} lost
+   * @returns {{ seconds: number, lost: number }}
+   */
+  retryPoll(failure, task, lost) {
+    // Опрос чаще раза в 2 секунды: выполнить пожелание сервера (`retryAfter`), а не падать.
+    if (failure instanceof RateLimitedError) {
+      return { seconds: Math.max(failure.retryAfter ?? 0, this.minPollInterval), lost };
+    }
+    if (!(failure instanceof VubError)) throw failure;
+    const broken = (failure.status ?? 0) >= 500;
+    if (!broken && !(failure instanceof ConnectionLostError)) {
+      failure.task ??= task;
+      throw failure;
+    }
+    const seconds = this.backoff(Math.min(lost + 1, 6));
+    return { seconds: broken ? Math.max(seconds, this.minPollInterval) : seconds, lost: lost + 1 };
   }
 
   /**
@@ -406,14 +559,31 @@ export class VubClient {
    * @param {string} path
    */
   async download(taskOrUrl, path) {
-    let link = taskOrUrl;
-    if (!/^https?:\/\//.test(taskOrUrl)) {
-      const current = await this.status(taskOrUrl);
-      if (current.state !== 'done' || !current.url) {
-        throw new VubError(`the video is not ready: ${current.state}`, { code: 'not_ready', task: taskOrUrl });
+    if (/^https?:\/\//.test(taskOrUrl)) return this.save(taskOrUrl, path);
+    let current;
+    for (;;) {
+      try {
+        current = await this.status(taskOrUrl);
+        break;
+      } catch (failure) {
+        // Сразу после `wait` этот запрос статуса идёт раньше, чем разрешает сервер: пауза та же, что в `wait`.
+        if (!(failure instanceof RateLimitedError)) throw failure;
+        await sleep(this.retryPoll(failure, taskOrUrl, 0).seconds);
       }
-      link = current.url;
     }
+    if (current.state !== 'done' || !current.url) {
+      throw new VubError(`the video is not ready: ${current.state}`, { code: 'not_ready', task: taskOrUrl });
+    }
+    const link = current.url;
+    return ofTask(taskOrUrl, () => this.save(link, path));
+  }
+
+  /**
+   * Скачивание по ссылке с повторами.
+   * @param {string} link
+   * @param {string} path
+   */
+  async save(link, path) {
     await mkdir(dirname(path), { recursive: true });
     for (let attempt = 1; ; attempt += 1) {
       const failure = await this.downloadOnce(link, path);
@@ -434,6 +604,10 @@ export class VubClient {
   async downloadOnce(link, path) {
     try {
       const reply = await fetch(link, { signal: AbortSignal.timeout(600_000) });
+      if (reply.status >= 500) {
+        await reply.body?.cancel();
+        return new Error(`HTTP ${reply.status}`);
+      }
       if (!reply.ok || !reply.body) {
         throw new VubError(`download refused: HTTP ${reply.status}`, { code: `download_${reply.status}`, status: reply.status });
       }
@@ -451,13 +625,14 @@ export class VubClient {
    * @param {string} task
    */
   async cancel(task) {
-    const { data } = await this.call('POST', `/tasks/${task}/cancel`);
+    const { data } = await ofTask(task, () => this.call('POST', `/tasks/${task}/cancel`));
     return { task: String(data.task), state: String(data.state), refunded: data.refunded, balance: data.balance };
   }
 
   /**
    * Отмена пачкой: до 100 номеров за запрос, длинный список библиотека делит сама. Отказ по номеру (`not_found`) - в
-   * поле `error` результата, а не исключение.
+   * поле `error` результата, а не исключение. Отказ запроса очередной пачки - исключение; результаты уже отменённых
+   * заданий - в его поле `items`.
    * @param {Iterable<string>} tasks
    */
   async cancelMany(tasks) {
@@ -473,11 +648,16 @@ export class VubClient {
       balance = Number(data.balance ?? 0);
       batch = [];
     };
-    for (const task of tasks) {
-      batch.push(task);
-      if (batch.length === BATCH) await send();
+    try {
+      for (const task of tasks) {
+        batch.push(task);
+        if (batch.length === BATCH) await send();
+      }
+      if (batch.length) await send();
+    } catch (error) {
+      if (error instanceof VubError) error.items = items;
+      throw error;
     }
-    if (batch.length) await send();
     return { items, balance };
   }
 
@@ -486,8 +666,12 @@ export class VubClient {
   /**
    * Создаёт видео из череды файлов (массив, генератор, асинхронный генератор любой длины). Одновременно идёт не больше
    * `concurrency` заданий (по умолчанию 100 - пул потоков аккаунта); файлы берутся по одному, память от числа файлов
-   * не растёт. Итоги отдаются по мере готовности: `{ file, task }` или `{ file, error }`. Выход из цикла
-   * останавливает выдачу новых заданий, идущие дождутся конца.
+   * не растёт. Итоги отдаются по мере готовности: `{ file, task }` или `{ file, error }` (номер задания -
+   * `error.task`). Выход из цикла останавливает выдачу новых заданий, идущие дождутся конца.
+   *
+   * Отказ по пределу (`rate_limited`, `too_many_uploads`) - не ошибка файла:
+   * библиотека ждёт срок сервера и повторяет тот же шаг, новые файлы на это время не берёт. Функция обратной
+   * связи получает состояние `rate_limited`. Выход из цикла прерывает это ожидание.
    * @param {Iterable<string | [string, Record<string, string>]> | AsyncIterable<string | [string, Record<string, string>]>} files
    * @param {{ concurrency?: number, timeout?: number, onProgress?: OnProgress }} [options]
    * @returns {AsyncGenerator<{ file: string, task?: ReturnType<typeof VubClient.task>, error?: VubError }>}
@@ -497,38 +681,93 @@ export class VubClient {
     const source = Symbol.asyncIterator in files ? files[Symbol.asyncIterator]() : files[Symbol.iterator]();
     /** @type {Map<number, Promise<{ id: number, outcome: { file: string, task?: ReturnType<typeof VubClient.task>, error?: VubError } }>>} */
     const pending = new Map();
+    const gate = new Gate();
     let ended = false;
     let id = 0;
+    const start = (/** @type {string | [string, Record<string, string>]} */ item) => {
+      const number = id;
+      id += 1;
+      pending.set(number, this.one(item, options, gate).then((outcome) => ({ id: number, outcome })));
+    };
     try {
       for (;;) {
-        while (!ended && pending.size < limit) {
-          const next = await source.next();
-          if (next.done) {
-            ended = true;
-            break;
-          }
-          const number = id;
-          id += 1;
-          pending.set(number, this.one(next.value, options).then((outcome) => ({ id: number, outcome })));
+        if (!ended) ended = await takeFiles(source, () => pending.size < limit && !gate.left(), start);
+        if (pending.size === 0) {
+          if (ended) return;
+          await gate.wait();
+          continue;
         }
-        if (pending.size === 0) return;
-        const { id: finished, outcome } = await Promise.race(pending.values());
-        pending.delete(finished);
-        yield outcome;
+        const first = await this.firstDone([...pending.values()], ended ? 0 : gate.left());
+        if (first === null) continue;
+        pending.delete(first.id);
+        yield first.outcome;
       }
     } finally {
+      gate.stop();
       await Promise.allSettled(pending.values());
+    }
+  }
+
+  /**
+   * Первый готовый из идущих или `null`, когда вышел срок паузы `left` и пора брать новые файлы.
+   * @template T
+   * @param {Promise<T>[]} running
+   * @param {number} left
+   * @returns {Promise<T | null>}
+   */
+  async firstDone(running, left) {
+    if (!left) return Promise.race(running);
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer;
+    const open = /** @type {Promise<null>} */ (new Promise((done) => {
+      timer = setTimeout(() => done(null), left * 1000);
+    }));
+    try {
+      return await Promise.race([...running, open]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Шаг череды через общую паузу: отказ по пределу ждёт срок сервера и повторяет тот же шаг.
+   * @template T
+   * @param {Gate} gate
+   * @param {() => Promise<T>} step
+   * @param {OnProgress | undefined} onProgress
+   * @param {string} [task]
+   * @returns {Promise<T>}
+   */
+  async through(gate, step, onProgress, task = '') {
+    /** @type {RateLimitedError | null} */
+    let refusal = null;
+    for (;;) {
+      if (!(await gate.wait())) {
+        throw refusal ?? new RateLimitedError('the run was stopped during the pause of the limit', { code: 'rate_limited', task: task || null });
+      }
+      try {
+        return await step();
+      } catch (error) {
+        if (!(error instanceof RateLimitedError)) throw error;
+        refusal = error;
+        gate.hold(Math.max(error.retryAfter || LIMIT_PAUSE, this.retryDelay));
+        onProgress?.({ percent: 0, state: 'rate_limited', text: error.text, queuePosition: null, task });
+      }
     }
   }
 
   /**
    * @param {string | [string, Record<string, string>]} item
    * @param {{ timeout?: number, onProgress?: OnProgress }} options
+   * @param {Gate} gate
    */
-  async one(item, options) {
+  async one(item, options, gate) {
     const [path, files] = typeof item === 'string' ? [item, undefined] : item;
+    const { timeout, onProgress } = options;
     try {
-      return { file: path, task: await this.createAndWait(path, { files, timeout: options.timeout, onProgress: options.onProgress }) };
+      const { task } = await this.through(gate, () => this.upload(path, { files, onProgress }), onProgress);
+      await this.through(gate, () => this.confirm(task), onProgress, task);
+      return { file: path, task: await this.wait(task, { timeout, onProgress }) };
     } catch (error) {
       if (error instanceof VubError) return { file: path, error };
       throw error;

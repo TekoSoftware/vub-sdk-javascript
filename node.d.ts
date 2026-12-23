@@ -8,6 +8,10 @@ declare module 'node:fs' {
 declare module 'node:fs/promises' {
   export function mkdir(path: string, options: { recursive: boolean }): Promise<void>;
   export function rename(from: string, to: string): Promise<void>;
+  export function open(path: string): Promise<{
+    read(buffer: Uint8Array, offset: number, length: number, position: null): Promise<{ bytesRead: number }>;
+    close(): Promise<void>;
+  }>;
 }
 declare module 'node:path' {
   export function dirname(path: string): string;

@@ -1,7 +1,7 @@
 {
   "name": "vub-video",
   "version": "0.1.0",
-  "description": "Клиент публичного API Video Unique Booster (категория «Видео»): создать видео и дождаться готовности. Без зависимостей.",
+  "description": "Клиент публичного API Video Unique Booster: создать видео и дождаться готовности. Без зависимостей.",
   "type": "module",
   "main": "./index.js",
   "types": "./index.d.ts",

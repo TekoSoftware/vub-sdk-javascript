@@ -7,31 +7,31 @@
 //en PROJECT - a number: the project number. Replace 0 with your number.
 //ru FROM_REQUEST - список названий: настройки, файл которых идёт вместе с запросом. Пустой список - таких настроек нет.
 //en FROM_REQUEST - a list of names: the settings whose file goes with the request. An empty list means there are none.
-//ru Ключ - строка вида vub_...: пример берёт её из переменной окружения VUB_KEY. В код ключ не вписывается.
-//en The key - a string like vub_...: the example reads it from the VUB_KEY environment variable. Do not type the key in the code.
+//ru API_KEY - строка: ваш API-ключ вида vub_.... Замените vub_... своим API-ключом.
+//en API_KEY - a string: your API key like vub_.... Replace vub_... with your API key.
+//ru API_URL - адрес сервера API.
+//en API_URL - the address of the API server.
 const PROJECT = 0;
+/** @type {string} */
+const API_KEY = 'vub_...';
+const API_URL = 'https://cloud.videouniquebooster.com';
 //ru Список настроек с файлом из запроса: пустой список - файлов из запроса нет.
 //en The settings with a file from the request: an empty list means no files from the request.
 /** @type {string[]} */
 const FROM_REQUEST = [];
 //
-//ru Как задать ключ в окне, где запускается пример (ключ действует, пока окно открыто):
-//en How to set the key in the window where the example runs (the key lasts while the window is open):
-//ru   Windows PowerShell:         $env:VUB_KEY = "vub_..."
-//en   Windows PowerShell:           $env:VUB_KEY = "vub_..."
-//ru   Windows, командная строка:  set VUB_KEY=vub_...
-//en   Windows, command prompt:      set VUB_KEY=vub_...
-//ru   macOS и Linux (bash, zsh):  export VUB_KEY=vub_...
-//en   macOS and Linux (bash, zsh):  export VUB_KEY=vub_...
-//
-//ru Нужно: Node.js 18 или новее, ключ в переменной окружения VUB_KEY.
-//en Needs: Node.js 18 or newer, the key in the VUB_KEY environment variable.
-//ru Ключ хранится только на сервере, не в коде страницы и не у посетителей.
-//en The key stays on the server only: not in page code, not with visitors.
+//ru Нужно: Node.js 18 или новее.
+//en Needs: Node.js 18 or newer.
+//ru API-ключ хранится только на сервере, не в коде страницы и не у посетителей.
+//en The API key stays on the server only: not in page code, not with visitors.
 //ru Создание занимает минуты: makeVideo вызывается из фоновой задачи.
 //en Creation takes minutes: call makeVideo from a background job.
-//ru Номер задания хранится рядом с номером заказа (файл vub-orders.json; на сайте - ваша база данных).
-//en The task number is kept next to the order number (the file vub-orders.json; on a site - your database).
+//ru Номер задания хранится рядом с номером заказа (папка vub-orders, файл на каждый заказ; на сайте - ваша база данных).
+//en The task number is kept next to the order number (the folder vub-orders, a file per order; on a site - your database).
+//ru Разные заказы можно запускать одновременно. Один номер заказа не запускайте в двух процессах сразу:
+//ru оба передадут файл, и кредиты спишутся дважды.
+//en Different orders can run at the same time. Do not run one order number in two processes at once:
+//en both would send the file and the credits would be charged twice.
 //ru Повтор с тем же номером заказа не передаёт файл и не списывает кредиты второй раз.
 //en A repeat with the same order number does not send the file and does not charge a second time.
 //
@@ -43,18 +43,19 @@ const FROM_REQUEST = [];
 //ru В своём коде: const url = await makeVideo('clip.mp4', 'order-1001', files);
 //en In your code: const url = await makeVideo('clip.mp4', 'order-1001', files);
 
-import { createReadStream } from 'node:fs';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { constants, createReadStream } from 'node:fs';
+import { access, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
-import { extname } from 'node:path';
+import { extname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 
-const API = `${process.env.VUB_API_URL || 'https://cloud.videouniquebooster.com'}/api/v1/video`;
-//ru Файл с номерами заданий по номерам заказов. На сайте это таблица вашей базы данных.
-//en The file with task numbers by order numbers. On a site this is a table of your database.
-const ORDERS = process.env.VUB_ORDERS || 'vub-orders.json';
+const API = `${API_URL}/api/v1`;
+//ru Папка с номерами заданий: по файлу на заказ. На сайте это таблица вашей базы данных.
+//en The folder with task numbers: a file per order. On a site this is a table of your database.
+const ORDERS = 'vub-orders';
 //ru Проверка до первого запроса: расширения, которые принимает сервис. Сервер расширение не получает.
 //en A check before the first request: the extensions the service takes. The server does not receive the extension.
 const EXTENSIONS = new Set([
@@ -65,13 +66,16 @@ const EXTENSIONS = new Set([
 //en Refusals after which the same request is sent again after the server term.
 const WAIT = ['busy', 'confirm_in_progress', 'rate_limited', 'too_many_uploads', 'storage_unavailable'];
 const AGAIN = 'run again with the same order number: no second charge';
+//ru Отказы, после которых номер задания остаётся записанным: файл уже у сервиса, повтор заказа не спишет дважды.
+//en Refusals after which the task number stays saved: the file is already with the service, a repeat never charges twice.
+const KEEP = ['connection_lost', 'internal_error', 'http_5', ...WAIT];
 
 /**
  * @typedef {{ error?: { code?: string, message?: string }, state?: string, task?: string, url?: string,
  *   retry_after?: number, reason?: { code: string, text: string },
  *   upload?: { video: Slot, files: Record<string, Slot> } }} Answer
  * @typedef {{ url: string, headers?: Record<string, string> }} Slot
- * @typedef {Record<string, { task: string, uploaded: boolean }>} Orders
+ * @typedef {{ task: string, uploaded: boolean }} Order
  */
 
 /** @param {number} seconds */
@@ -90,7 +94,7 @@ async function send(method, path, body) {
     try {
       const response = await fetch(API + path, {
         method,
-        headers: { Authorization: `Bearer ${process.env.VUB_KEY}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${API_KEY}`, 'Content-Type': 'application/json' },
         body: body && JSON.stringify(body),
         signal: AbortSignal.timeout(90_000),
       });
@@ -115,7 +119,10 @@ async function api(method, path, body) {
     if (response.ok) return data;
     const code = data.error?.code ?? `http_${response.status}`;
     const pause = Number(response.headers.get('retry-after')) || 15;
-    if (!WAIT.includes(code) || pause > 60 || attempt >= 30) throw new Error(`${code}: ${data.error?.message}`);
+    //ru Чтение состояния повторяется и при сбое сервера (500-504): оно ничего не меняет.
+    //en Reading the state is repeated on a server failure (500-504) too: it changes nothing.
+    const again = WAIT.includes(code) || (method === 'GET' && response.status >= 500);
+    if (!again || pause > 60 || attempt >= 30) throw new Error(`${code}: ${data.error?.message}`);
     await sleep(pause);
   }
 }
@@ -165,20 +172,36 @@ async function put(slot, path) {
   }
 }
 
-/** @returns {Promise<Orders>} */
-async function loadOrders() {
-  return JSON.parse(await readFile(ORDERS, 'utf8').catch(() => '{}'));
-}
+//ru Один файл на заказ: процессы с разными заказами не переписывают записи друг друга.
+//en A file per order: processes with different orders never rewrite each other's records.
+/** @param {string} order */
+const orderPath = (order) => join(ORDERS, `${createHash('sha256').update(order).digest('hex')}.json`);
 
 /**
  * @param {string} order
- * @param {{ task: string, uploaded: boolean } | null} entry
+ * @returns {Promise<Order | null>}
+ */
+async function loadOrder(order) {
+  const text = await readFile(orderPath(order), 'utf8').catch((error) => {
+    if (error.code === 'ENOENT') return 'null';
+    throw error;
+  });
+  return JSON.parse(text);
+}
+
+//ru Запись через временный файл и переименование: оборванный запуск не оставляет половину файла. null - удалить.
+//en Writing through a temporary file and a rename: a broken run leaves no half of a file. null removes the order.
+/**
+ * @param {string} order
+ * @param {Order | null} entry
  */
 async function saveOrder(order, entry) {
-  const found = await loadOrders();
-  if (entry) found[order] = entry;
-  else delete found[order];
-  await writeFile(ORDERS, JSON.stringify(found));
+  const path = orderPath(order);
+  if (!entry) return rm(path, { force: true });
+  await mkdir(ORDERS, { recursive: true });
+  const part = `${path}.${process.pid}.tmp`;
+  await writeFile(part, JSON.stringify(entry));
+  await rename(part, path);
 }
 
 /**
@@ -204,6 +227,7 @@ async function waitFor(orderId, task) {
  */
 async function check(role, path) {
   if (!path || !(await stat(path).then((info) => info.isFile(), () => false))) throw new Error(`file_missing: ${role}`);
+  if (!(await access(path, constants.R_OK).then(() => true, () => false))) throw new Error(`file_unreadable: ${role}`);
   if (!EXTENSIONS.has(extname(path).slice(1).toLowerCase())) throw new Error(`unsupported_file: ${path}`);
 }
 
@@ -219,7 +243,8 @@ async function confirm(orderId, task) {
   try {
     await api('POST', `/tasks/${task}/confirm`);
   } catch (error) {
-    if (!/** @type {Error} */ (error).message.startsWith('connection_lost')) await saveOrder(orderId, null);
+    const { message } = /** @type {Error} */ (error);
+    if (!KEEP.some((code) => message.startsWith(code))) await saveOrder(orderId, null);
     throw error;
   }
 }
@@ -248,7 +273,7 @@ async function sendFiles(orderId, sources) {
  * @returns {Promise<string>}
  */
 export async function makeVideo(videoPath, orderId, files = {}) {
-  if (!process.env.VUB_KEY) throw new Error('no_key: VUB_KEY is not set');
+  if (API_KEY === '' || API_KEY === 'vub_...') throw new Error('no_key: set API_KEY at the top of the file');
   if (!orderId) throw new Error('no_order: the order number is empty');
   /** @type {Record<string, string | undefined>} */
   const sources = { video: videoPath };
@@ -257,7 +282,7 @@ export async function makeVideo(videoPath, orderId, files = {}) {
 
   //ru Повтор того же заказа: номер задания уже записан, файл второй раз не передаётся.
   //en A repeat of the same order: the task number is already saved, the file is not sent again.
-  const saved = (await loadOrders())[orderId];
+  const saved = await loadOrder(orderId);
   let task = saved?.task ?? '';
   const state = task ? (await api('GET', `/tasks/${task}`)).state : '';
   if (['done', 'queued', 'waiting', 'processing'].includes(String(state))) return waitFor(orderId, task);

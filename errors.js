@@ -18,16 +18,21 @@ export class VubError extends Error {
     this.field = extra.field ?? null;
     this.retryAfter = extra.retryAfter ?? null;
     this.task = extra.task ?? null;
+    /**
+     * Отмена пачкой, оборванная ошибкой: результаты уже сделанных отмен.
+     * @type {{ task: string, state: string | null, refunded: number, error: string | null }[]}
+     */
+    this.items = [];
     /** Идентификатор запроса от сервера: его называют поддержке вместе с номером задания. */
     this.requestId = extra.requestId ?? null;
   }
 }
 
-/** Ключ не указан или сервер его не принял. */
+/** API-ключ не указан или сервер его не принял. */
 export class InvalidKeyError extends VubError {
   kind = 'invalid_key';
 }
-/** У ключа нет права на метод или доступ к API закрыт. */
+/** У API-ключа нет права на метод или доступ к API закрыт. */
 export class AccessDeniedError extends VubError {
   kind = 'access_denied';
 }
@@ -51,7 +56,7 @@ export class InsufficientCreditsError extends VubError {
     this.liftedByTopUp = extra.liftedByTopUp ?? true;
   }
 }
-/** Суточный предел ключа исчерпан (`remaining`); пополнение не помогает. */
+/** Суточный предел API-ключа исчерпан (`remaining`); пополнение не помогает. */
 export class DailyLimitError extends InsufficientCreditsError {
   kind = 'key_daily_limit';
 }

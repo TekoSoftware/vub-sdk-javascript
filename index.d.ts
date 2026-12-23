@@ -22,6 +22,8 @@ export class VubError extends Error {
   task: string | null;
   /** Идентификатор запроса от сервера: его называют поддержке вместе с номером задания. */
   requestId: string | null;
+  /** Отмена пачкой, оборванная ошибкой: результаты уже сделанных отмен. */
+  items: CancelItem[];
 }
 export class InvalidKeyError extends VubError {}
 export class AccessDeniedError extends VubError {}
@@ -63,7 +65,7 @@ export interface Progress {
 export type OnProgress = (event: Progress) => void;
 
 export interface ClientOptions {
-  /** Ключ `vub_...`; не указан - переменная окружения `VUB_KEY`. */
+  /** API-ключ `vub_...`; не указан - переменная окружения `VUB_KEY`. */
   key?: string;
   project: number;
   baseUrl?: string;
