@@ -128,6 +128,8 @@ async function run(op) {
       return await client.cancel(op.task);
     case 'cancel_many':
       return await client.cancelMany(op.tasks);
+    case 'projects':
+      return { projects: await client.projects() };
     case 'balance':
       return await client.balance();
     case 'create_many':

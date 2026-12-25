@@ -294,6 +294,15 @@ export class VubClient {
 
   // --- шаги -----------------------------------------------------------------------------------------------------
 
+  /**
+   * Проекты аккаунта (не более 100): номер и название каждого.
+   * @returns {Promise<{ number: number, name: string }[]>}
+   */
+  async projects() {
+    const { data } = await this.call('GET', '/projects');
+    return data.projects.map((/** @type {{ number: number, name: string }} */ item) => ({ number: item.number, name: item.name }));
+  }
+
   /** Свободные кредиты и остаток суточного предела API-ключа (`remaining`; `null` - предела нет). */
   async balance() {
     const { data } = await this.call('GET', '/balance');

@@ -84,6 +84,10 @@ export interface CreateOptions {
   onProgress?: OnProgress;
   timeout?: number;
 }
+export interface Project {
+  number: number;
+  name: string;
+}
 export interface Upload {
   task: string;
   state: string;
@@ -135,6 +139,8 @@ export interface Outcome {
 
 export class VubClient {
   constructor(options: ClientOptions);
+  /** Проекты аккаунта (не более 100). */
+  projects(): Promise<Project[]>;
   balance(): Promise<{ balance: number; remaining: number | null }>;
   upload(file: string, options?: Pick<CreateOptions, 'files' | 'project' | 'onProgress'>): Promise<Upload>;
   quote(task: string): Promise<Quote>;
